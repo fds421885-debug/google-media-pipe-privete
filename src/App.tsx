@@ -60,7 +60,7 @@ export default function App() {
     }
   }, []);
   const [engine, setEngine] = useState<TranscriptionEngine>(() =>
-    isWebSpeechSupported() ? "web-speech" : "whisper-local"
+    !isInIframe && isWebSpeechSupported() ? "web-speech" : "whisper-local"
   );
   const [language, setLanguage] = useState<string>("ar-EG");
   const [requireLipSync, setRequireLipSync] = useState<boolean>(false);
@@ -147,6 +147,7 @@ export default function App() {
     whisperProgress,
     whisperReady,
     whisperDevice,
+    preloadLocalEngine,
     prepareSpeechOnUserGesture,
     stopCurrentWebSpeech,
     handleAudioSamples16k,
@@ -172,6 +173,12 @@ export default function App() {
     onAutoSwitchEngine: handleAutoSwitchEngine,
     onAudioCaptureConflict: handleAudioCaptureConflict,
   });
+
+  useEffect(() => {
+    if (engine === "whisper-local") {
+      preloadLocalEngine();
+    }
+  }, [engine, preloadLocalEngine]);
 
   useEffect(() => {
     audioSamplesForwardRef.current = handleAudioSamples16k;
@@ -383,7 +390,7 @@ export default function App() {
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600 sm:text-base">
             يعمل بالكامل داخل متصفحك باستخدام Google MediaPipe للوجه والشفاه
-            ونموذج Whisper المحلي لتحويل الكلام إلى نص باللغة العربية والإنجليزية.
+            ومحرك Moonshine السريع / المتصفح لتحويل كلامك إلى نص فوراً مجاناً.
           </p>
         </section>
 

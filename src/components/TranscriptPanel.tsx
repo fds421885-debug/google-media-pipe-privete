@@ -143,20 +143,24 @@ export function TranscriptPanel({
   };
 
   const statusText = !isActive
-    ? "مجاني بالكامل 100% بدون أي API · جاهز للبدء"
+    ? engine === "whisper-local" && whisperProgress !== null
+      ? `جاري تجهيز محرك Moonshine المحلي مسبقاً (${whisperProgress}%)...`
+      : engine === "whisper-local" && whisperReady
+      ? "محرك Moonshine السريع جاهز (27MB · 0.25ث) · افتح الكاميرا"
+      : "مجاني بالكامل 100% بدون أي API · جاهز للبدء"
     : engine === "whisper-local" && whisperProgress !== null
-    ? `جاري تحميل نموذج Whisper المحلي لأول مرة (${whisperProgress}%)...`
+    ? `جاري تحميل محرك Moonshine السريع (${whisperProgress}%)...`
     : isCapturingSpeech
     ? "يلتقط كلامك الآن..."
     : isProcessingChunk
-    ? "جاري كتابة الجملة محلياً..."
+    ? "جاري كتابة الجملة فوراً..."
     : connectionState === "connecting"
     ? "جاري تشغيل الاستماع المباشر..."
     : connectionState === "listening"
     ? engine === "web-speech"
       ? "يستمع مباشرة كلمة بكلمة · مجاني وبدون API"
       : whisperReady
-      ? `يستمع محلياً (${whisperDevice === "webgpu" ? "WebGPU" : "WASM"}) · بدون API`
+      ? `يستمع محلياً بـ Moonshine (${whisperDevice === "webgpu" ? "WebGPU" : "WASM"}) · بدون API`
       : "يستمع محلياً في المتصفح · بدون API"
     : connectionState === "error"
     ? "تعذر الاستماع — راجع التنبيه"
@@ -214,15 +218,15 @@ export function TranscriptPanel({
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            Whisper المحلي (شامل)
+            Moonshine السريع (محلي)
           </button>
         </div>
 
-        {/* First-time Whisper model download progress bar */}
+        {/* First-time Moonshine model download progress bar */}
         {engine === "whisper-local" && whisperProgress !== null && (
           <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
             <div className="flex items-center justify-between text-xs text-slate-700">
-              <span>تحميل نموذج الصوت المحلي (يُحفظ في المتصفح للمرات القادمة)</span>
+              <span>تحميل نموذج Moonshine الخفيف 27MB (يُحفظ في المتصفح)</span>
               <span className="font-mono tabular-nums font-semibold">
                 {whisperProgress}%
               </span>
@@ -277,6 +281,20 @@ export function TranscriptPanel({
             <span>أوامر صوتية</span>
           </button>
         </div>
+
+        {isInIframe && webSpeechSupported && typeof window !== "undefined" && !lastVerificationNote && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-teal-200 bg-teal-50/70 px-3 py-2 text-xs text-teal-900">
+            <span>النافذة المدمجة تستخدم Moonshine المحلي السريع.</span>
+            <a
+              href={window.location.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-semibold text-teal-800 underline hover:text-teal-950 shrink-0"
+            >
+              افتح في تبويب مستقل
+            </a>
+          </div>
+        )}
 
         {lastVerificationNote && (
           <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 space-y-1.5">

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  SUPPORTED_LANGUAGES,
   type TranscriptSegment,
   type TranscriptionEngine,
 } from "../types/studio";
@@ -8,6 +7,12 @@ import {
   detectVoiceCommand,
   formatSmartTranscript,
 } from "../utils/smartTextProcessor";
+
+function getLocalModelKey(langCode: string): "ar" | "en" | "fr" {
+  if (langCode.startsWith("en")) return "en";
+  if (langCode.startsWith("fr")) return "fr";
+  return "ar";
+}
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -159,14 +164,15 @@ export function useSpeechTranscription({
   const fatalErrorRef = useRef<boolean>(false);
   const whisperReadyRef = useRef<boolean>(false);
 
-  // Adaptive MediaPipe VAD buffers for local Whisper
+  // Adaptive MediaPipe VAD buffers for fast local Moonshine/Whisper
   const preRollChunksRef = useRef<Float32Array[]>([]);
   const speechChunksRef = useRef<Float32Array[]>([]);
   const speechSamplesCountRef = useRef<number>(0);
+  const speechPeakAmpRef = useRef<number>(0);
   const isCapturingSpeechRef = useRef<boolean>(false);
   const lastVoiceDetectedAtRef = useRef<number>(0);
   const lastPartialSentAtRef = useRef<number>(0);
-  const noiseFloorRef = useRef<number>(0.004);
+  const noiseFloorRef = useRef<number>(0.005);
   const pendingJobsRef = useRef<number>(0);
   const partialJobActiveRef = useRef<boolean>(false);
 
@@ -393,9 +399,25 @@ export function useSpeechTranscription({
     };
 
     workerRef.current = worker;
-    worker.postMessage({ type: "init" });
+    worker.postMessage({
+      type: "init",
+      languageKey: getLocalModelKey(languageRef.current),
+    });
     return worker;
   }, [handleFinalPhrase]);
+
+  const preloadLocalEngine = useCallback(() => {
+    ensureWhisperWorker();
+  }, [ensureWhisperWorker]);
+
+  useEffect(() => {
+    if (workerRef.current) {
+      workerRef.current.postMessage({
+        type: "init",
+        languageKey: getLocalModelKey(language),
+      });
+    }
+  }, [language]);
 
   useEffect(() => {
     return () => {
@@ -408,14 +430,12 @@ export function useSpeechTranscription({
 
   const sendPartialSnapshotToWhisper = useCallback(() => {
     if (!whisperReadyRef.current || partialJobActiveRef.current) return;
-    if (speechSamplesCountRef.current < 16000 * 1.1) return;
+    if (speechSamplesCountRef.current < 16000 * 0.65) return;
+    if (speechPeakAmpRef.current < 0.02 && !isSpeechAudioRef.current) return;
 
     const merged = mergeFloat32Chunks(speechChunksRef.current);
     const worker = ensureWhisperWorker();
-    const langMeta = SUPPORTED_LANGUAGES.find(
-      (l) => l.code === languageRef.current
-    );
-    const whisperLang = langMeta?.whisperLang || "arabic";
+    const languageKey = getLocalModelKey(languageRef.current);
 
     partialJobActiveRef.current = true;
     lastPartialSentAtRef.current = Date.now();
@@ -425,32 +445,35 @@ export function useSpeechTranscription({
         id: `partial-${Date.now()}`,
         isPartial: true,
         audio: merged,
-        language: whisperLang,
+        languageKey,
       },
       [merged.buffer]
     );
-  }, [ensureWhisperWorker]);
+  }, [ensureWhisperWorker, isSpeechAudioRef]);
 
   const flushVadBufferToWhisper = useCallback(() => {
     const chunks = speechChunksRef.current;
     const totalSamples = speechSamplesCountRef.current;
+    const peakAmp = speechPeakAmpRef.current;
     speechChunksRef.current = [];
     speechSamplesCountRef.current = 0;
+    speechPeakAmpRef.current = 0;
     isCapturingSpeechRef.current = false;
     setIsCapturingSpeech(false);
 
-    // Require at least ~300ms of speech audio (4800 samples at 16kHz)
-    if (chunks.length === 0 || totalSamples < 4800) {
+    // Require at least ~320ms of real speech audio (5120 samples at 16kHz)
+    if (
+      chunks.length === 0 ||
+      totalSamples < 5120 ||
+      (peakAmp < 0.018 && !isSpeechAudioRef.current)
+    ) {
       setInterimText("");
       return;
     }
 
     const merged = mergeFloat32Chunks(chunks);
     const worker = ensureWhisperWorker();
-    const langMeta = SUPPORTED_LANGUAGES.find(
-      (l) => l.code === languageRef.current
-    );
-    const whisperLang = langMeta?.whisperLang || "arabic";
+    const languageKey = getLocalModelKey(languageRef.current);
 
     pendingJobsRef.current += 1;
     setIsProcessingChunk(true);
@@ -460,11 +483,11 @@ export function useSpeechTranscription({
         id: `${Date.now()}`,
         isPartial: false,
         audio: merged,
-        language: whisperLang,
+        languageKey,
       },
       [merged.buffer]
     );
-  }, [ensureWhisperWorker]);
+  }, [ensureWhisperWorker, isSpeechAudioRef]);
 
   // Receive 16kHz audio frames from MediaPipe Audio pipeline
   const handleAudioSamples16k = useCallback(
@@ -472,18 +495,21 @@ export function useSpeechTranscription({
       if (!isActiveRef.current || engineRef.current !== "whisper-local") return;
 
       let sumSq = 0;
+      let peak = 0;
       for (let i = 0; i < samples.length; i++) {
+        const abs = Math.abs(samples[i]);
+        if (abs > peak) peak = abs;
         sumSq += samples[i] * samples[i];
       }
       const rms = Math.sqrt(sumSq / samples.length);
       const copy = new Float32Array(samples);
 
-      const dynamicThreshold = Math.max(0.014, noiseFloorRef.current * 2.35);
+      const dynamicThreshold = Math.max(0.015, noiseFloorRef.current * 2.4);
       const now = Date.now();
       const voiceActive =
         rms >= dynamicThreshold ||
         (Boolean(isSpeechAudioRef.current) && rms >= 0.008) ||
-        (Boolean(isVisuallySpeakingRef.current) && rms >= 0.009);
+        (Boolean(isVisuallySpeakingRef.current) && rms >= 0.01);
 
       if (!voiceActive && !isCapturingSpeechRef.current) {
         noiseFloorRef.current = noiseFloorRef.current * 0.92 + rms * 0.08;
@@ -491,6 +517,9 @@ export function useSpeechTranscription({
 
       if (voiceActive) {
         lastVoiceDetectedAtRef.current = now;
+        if (peak > speechPeakAmpRef.current) {
+          speechPeakAmpRef.current = peak;
+        }
         if (!isCapturingSpeechRef.current) {
           isCapturingSpeechRef.current = true;
           lastPartialSentAtRef.current = now;
@@ -504,18 +533,18 @@ export function useSpeechTranscription({
         speechChunksRef.current.push(copy);
         speechSamplesCountRef.current += copy.length;
 
-        if (now - lastPartialSentAtRef.current >= 1650) {
+        if (now - lastPartialSentAtRef.current >= 850) {
           sendPartialSnapshotToWhisper();
         }
 
-        if (speechSamplesCountRef.current >= 16000 * 4.8) {
+        if (speechSamplesCountRef.current >= 16000 * 4.5) {
           flushVadBufferToWhisper();
         }
       } else if (isCapturingSpeechRef.current) {
         speechChunksRef.current.push(copy);
         speechSamplesCountRef.current += copy.length;
 
-        if (now - lastVoiceDetectedAtRef.current >= 480) {
+        if (now - lastVoiceDetectedAtRef.current >= 400) {
           flushVadBufferToWhisper();
         }
       } else {
@@ -862,6 +891,7 @@ export function useSpeechTranscription({
     whisperProgress,
     whisperReady,
     whisperDevice,
+    preloadLocalEngine,
     prepareSpeechOnUserGesture,
     stopCurrentWebSpeech,
     handleAudioSamples16k,
