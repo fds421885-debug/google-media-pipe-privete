@@ -50,8 +50,7 @@ export default function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
 
   const webSpeechAvailable = useMemo(() => isWebSpeechSupported(), []);
-  const [geminiConfigured, setGeminiConfigured] = useState(true);
-  const [engine, setEngine] = useState<TranscriptionEngine>("smart-auto");
+  const [engine, setEngine] = useState<TranscriptionEngine>("whisper-local");
   const [language, setLanguage] = useState<string>("ar-EG");
   const [requireLipSync, setRequireLipSync] = useState<boolean>(false);
   const [smartPunctuation, setSmartPunctuation] = useState<boolean>(true);
@@ -62,24 +61,6 @@ export default function App() {
   const [savedSessions, setSavedSessions] = useState<SavedSession[]>(() =>
     loadSavedSessions()
   );
-
-  useEffect(() => {
-    fetch("/api/health")
-      .then((r) => r.json())
-      .then((data: { geminiConfigured?: boolean }) => {
-        const available = Boolean(data.geminiConfigured);
-        setGeminiConfigured(available);
-        if (!available && isWebSpeechSupported()) {
-          setEngine("web-speech");
-        }
-      })
-      .catch(() => {
-        setGeminiConfigured(false);
-        if (isWebSpeechSupported()) {
-          setEngine("web-speech");
-        }
-      });
-  }, []);
 
   useEffect(() => {
     if (!isActive) return;
@@ -150,6 +131,9 @@ export default function App() {
     filteredSnippets,
     lastVerificationNote,
     isProcessingChunk,
+    whisperProgress,
+    whisperReady,
+    whisperDevice,
     handleAudioSamples16k,
     clearTranscript,
     restoreFilteredSnippet,
@@ -159,7 +143,6 @@ export default function App() {
   } = useSpeechTranscription({
     isActive,
     engine,
-    geminiConfigured,
     language,
     requireLipSync,
     smartPunctuation,
@@ -347,11 +330,11 @@ export default function App() {
             className="font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl"
             style={{ textWrap: "balance" }}
           >
-            تحدث أمام الكاميرا وحوّل كلامك إلى نص فوراً
+            تحدث أمام الكاميرا وحوّل كلامك إلى نص مجاناً بدون API
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600 sm:text-base">
-            تتبع حي لحركة الشفاه والوجه والصوت عبر Google MediaPipe مع تحويل
-            فوري وموثوق للكلام باللغة العربية والإنجليزية.
+            يعمل بالكامل داخل متصفحك باستخدام Google MediaPipe للوجه والشفاه
+            ونموذج Whisper المحلي لتحويل الكلام إلى نص باللغة العربية والإنجليزية.
           </p>
         </section>
 
@@ -392,7 +375,6 @@ export default function App() {
             <TranscriptPanel
               isActive={isActive}
               engine={engine}
-              geminiConfigured={geminiConfigured}
               webSpeechSupported={webSpeechAvailable}
               language={language}
               requireLipSync={requireLipSync}
@@ -400,6 +382,9 @@ export default function App() {
               enableVoiceCommands={enableVoiceCommands}
               connectionState={connectionState}
               isProcessingChunk={isProcessingChunk}
+              whisperProgress={whisperProgress}
+              whisperReady={whisperReady}
+              whisperDevice={whisperDevice}
               errorMessage={errorMessage}
               lastVerificationNote={lastVerificationNote ?? switchNotice}
               filteredSnippets={filteredSnippets}

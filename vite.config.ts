@@ -6,6 +6,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
@@ -25,6 +26,19 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+
+          // Copy MediaPipe WASM runtimes into dist/ for static hosting (GitHub Pages)
+          const visionWasmSrc = path.resolve(__dirname, 'node_modules/@mediapipe/tasks-vision/wasm');
+          const visionWasmDest = path.resolve(distDir, 'mediapipe-wasm/vision');
+          if (fs.existsSync(distDir) && fs.existsSync(visionWasmSrc)) {
+            fs.cpSync(visionWasmSrc, visionWasmDest, {recursive: true, force: true});
+          }
+
+          const audioWasmSrc = path.resolve(__dirname, 'node_modules/@mediapipe/tasks-audio/wasm');
+          const audioWasmDest = path.resolve(distDir, 'mediapipe-wasm/audio');
+          if (fs.existsSync(distDir) && fs.existsSync(audioWasmSrc)) {
+            fs.cpSync(audioWasmSrc, audioWasmDest, {recursive: true, force: true});
+          }
         },
       },
     ],
@@ -32,6 +46,9 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+    },
+    worker: {
+      format: 'es' as const,
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

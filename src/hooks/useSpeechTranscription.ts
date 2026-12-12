@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { TranscriptSegment, TranscriptionEngine } from "../types/studio";
+import {
+  SUPPORTED_LANGUAGES,
+  type TranscriptSegment,
+  type TranscriptionEngine,
+} from "../types/studio";
 import {
   detectVoiceCommand,
   formatSmartTranscript,
@@ -61,73 +65,21 @@ function formatNowTime(): string {
   });
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  const chunkSize = 8192;
-  let binary = "";
-  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
-    binary += String.fromCharCode(...slice);
+function mergeFloat32Chunks(chunks: Float32Array[]): Float32Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const merged = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
   }
-  return btoa(binary);
-}
-
-function floatToInt16Base64(float32: Float32Array): string {
-  const int16 = new Int16Array(float32.length);
-  for (let i = 0; i < float32.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, float32[i]));
-    int16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-  }
-  return bytesToBase64(new Uint8Array(int16.buffer));
-}
-
-function encodeWav16kBase64(chunks: Float32Array[]): string {
-  let totalSamples = 0;
-  for (const c of chunks) totalSamples += c.length;
-
-  const dataBytes = totalSamples * 2;
-  const buffer = new ArrayBuffer(44 + dataBytes);
-  const view = new DataView(buffer);
-
-  const writeStr = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + dataBytes, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // Mono
-  view.setUint32(24, 16000, true);
-  view.setUint32(28, 32000, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, dataBytes, true);
-
-  let offset = 44;
-  for (const chunk of chunks) {
-    for (let i = 0; i < chunk.length; i++) {
-      const clamped = Math.max(-1, Math.min(1, chunk[i]));
-      view.setInt16(
-        offset,
-        clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff,
-        true
-      );
-      offset += 2;
-    }
-  }
-
-  return bytesToBase64(new Uint8Array(buffer));
+  return merged;
 }
 
 interface UseSpeechTranscriptionOptions {
   isActive: boolean;
   engine: TranscriptionEngine;
-  geminiConfigured: boolean;
   language: string;
   requireLipSync: boolean;
   smartPunctuation: boolean;
@@ -146,7 +98,6 @@ interface UseSpeechTranscriptionOptions {
 export function useSpeechTranscription({
   isActive,
   engine,
-  geminiConfigured,
   language,
   requireLipSync,
   smartPunctuation,
@@ -173,17 +124,19 @@ export function useSpeechTranscription({
     null
   );
   const [isProcessingChunk, setIsProcessingChunk] = useState(false);
+  const [whisperProgress, setWhisperProgress] = useState<number | null>(null);
+  const [whisperReady, setWhisperReady] = useState(false);
+  const [whisperDevice, setWhisperDevice] = useState<"webgpu" | "wasm" | null>(
+    null
+  );
   const [restartToken, setRestartToken] = useState(0);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const wsReadyRef = useRef<boolean>(false);
-  const useVadChunkFallbackRef = useRef<boolean>(false);
+  const workerRef = useRef<Worker | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
 
   const isActiveRef = useRef(isActive);
   const engineRef = useRef(engine);
   const languageRef = useRef(language);
-  const geminiConfiguredRef = useRef(geminiConfigured);
   const requireLipSyncRef = useRef(requireLipSync);
   const smartPunctuationRef = useRef(smartPunctuation);
   const enableVoiceCommandsRef = useRef(enableVoiceCommands);
@@ -191,13 +144,13 @@ export function useSpeechTranscription({
   const latestInterimRef = useRef<string>("");
   const fatalErrorRef = useRef<boolean>(false);
 
-  // MediaPipe VAD audio chunking buffers (used when WebSocket live stream is unavailable)
+  // MediaPipe VAD audio chunking buffers for local Whisper
   const preRollChunksRef = useRef<Float32Array[]>([]);
   const speechChunksRef = useRef<Float32Array[]>([]);
   const speechSamplesCountRef = useRef<number>(0);
   const isCapturingSpeechRef = useRef<boolean>(false);
   const lastVoiceDetectedAtRef = useRef<number>(0);
-  const pendingUploadsRef = useRef<number>(0);
+  const pendingJobsRef = useRef<number>(0);
 
   useEffect(() => {
     isActiveRef.current = isActive;
@@ -210,10 +163,6 @@ export function useSpeechTranscription({
   useEffect(() => {
     languageRef.current = language;
   }, [language]);
-
-  useEffect(() => {
-    geminiConfiguredRef.current = geminiConfigured;
-  }, [geminiConfigured]);
 
   useEffect(() => {
     requireLipSyncRef.current = requireLipSync;
@@ -343,68 +292,101 @@ export function useSpeechTranscription({
     ]
   );
 
-  const flushVadBuffer = useCallback(() => {
+  // Initialize & manage local Whisper Web Worker
+  const ensureWhisperWorker = useCallback(() => {
+    if (workerRef.current) return workerRef.current;
+
+    const worker = new Worker(
+      new URL("../workers/whisperWorker.ts", import.meta.url),
+      { type: "module" }
+    );
+
+    worker.onmessage = (
+      event: MessageEvent<{
+        type: "loading" | "ready" | "result" | "error";
+        progress?: number;
+        device?: "webgpu" | "wasm";
+        text?: string;
+        error?: string;
+      }>
+    ) => {
+      const msg = event.data;
+      if (msg.type === "loading") {
+        setWhisperProgress(msg.progress ?? 0);
+        setConnectionState("connecting");
+      } else if (msg.type === "ready") {
+        setWhisperProgress(null);
+        setWhisperReady(true);
+        setWhisperDevice(msg.device ?? "wasm");
+        if (isActiveRef.current && engineRef.current === "whisper-local") {
+          setConnectionState("listening");
+          setErrorMessage(null);
+        }
+      } else if (msg.type === "result") {
+        pendingJobsRef.current = Math.max(0, pendingJobsRef.current - 1);
+        if (pendingJobsRef.current === 0) {
+          setIsProcessingChunk(false);
+        }
+        if (msg.text && msg.text.trim()) {
+          handleFinalPhrase(msg.text, 94);
+        }
+      } else if (msg.type === "error") {
+        pendingJobsRef.current = Math.max(0, pendingJobsRef.current - 1);
+        if (pendingJobsRef.current === 0) {
+          setIsProcessingChunk(false);
+        }
+        setErrorMessage(msg.error || "حدث خطأ في نموذج Whisper المحلي.");
+      }
+    };
+
+    workerRef.current = worker;
+    worker.postMessage({ type: "init" });
+    return worker;
+  }, [handleFinalPhrase]);
+
+  useEffect(() => {
+    return () => {
+      if (workerRef.current) {
+        workerRef.current.terminate();
+        workerRef.current = null;
+      }
+    };
+  }, []);
+
+  const flushVadBufferToWhisper = useCallback(() => {
     const chunks = speechChunksRef.current;
     const totalSamples = speechSamplesCountRef.current;
     speechChunksRef.current = [];
     speechSamplesCountRef.current = 0;
     isCapturingSpeechRef.current = false;
 
-    // Require at least ~320ms of audio (5120 samples at 16kHz)
-    if (chunks.length === 0 || totalSamples < 5120 || !geminiConfiguredRef.current) {
+    // Require at least ~350ms of speech audio (5600 samples at 16kHz)
+    if (chunks.length === 0 || totalSamples < 5600) {
       return;
     }
 
-    const wavBase64 = encodeWav16kBase64(chunks);
-    pendingUploadsRef.current += 1;
-    setIsProcessingChunk(true);
+    const merged = mergeFloat32Chunks(chunks);
+    const worker = ensureWhisperWorker();
+    const langMeta = SUPPORTED_LANGUAGES.find((l) => l.code === languageRef.current);
+    const whisperLang = langMeta?.whisperLang || "arabic";
 
-    fetch("/api/transcribe-audio", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        audioBase64: wavBase64,
-        mimeType: "audio/wav",
-        language: languageRef.current,
-      }),
-    })
-      .then((res) => res.json())
-      .then((data: { text?: string; error?: string }) => {
-        if (data.text && data.text.trim()) {
-          handleFinalPhrase(data.text, 95);
-        } else if (data.error) {
-          setErrorMessage(data.error);
-        }
-      })
-      .catch(() => {
-        // Ignore transient network hiccups
-      })
-      .finally(() => {
-        pendingUploadsRef.current = Math.max(0, pendingUploadsRef.current - 1);
-        if (pendingUploadsRef.current === 0) {
-          setIsProcessingChunk(false);
-        }
-      });
-  }, [handleFinalPhrase]);
+    pendingJobsRef.current += 1;
+    setIsProcessingChunk(true);
+    worker.postMessage(
+      {
+        type: "transcribe",
+        id: `${Date.now()}`,
+        audio: merged,
+        language: whisperLang,
+      },
+      [merged.buffer]
+    );
+  }, [ensureWhisperWorker]);
 
   // Receive 16kHz audio frames from MediaPipe Audio pipeline
   const handleAudioSamples16k = useCallback(
     (samples: Float32Array) => {
-      if (!isActiveRef.current || engineRef.current !== "smart-auto") return;
-
-      // Primary path: Gemini Live WebSocket streaming
-      if (
-        wsRef.current &&
-        wsRef.current.readyState === WebSocket.OPEN &&
-        wsReadyRef.current &&
-        !useVadChunkFallbackRef.current
-      ) {
-        wsRef.current.send(JSON.stringify({ audio: floatToInt16Base64(samples) }));
-        return;
-      }
-
-      // Automatic Backup path: MediaPipe Voice-Activity-Driven WAV Transcription
-      if (!useVadChunkFallbackRef.current) return;
+      if (!isActiveRef.current || engineRef.current !== "whisper-local") return;
 
       let sumSq = 0;
       for (let i = 0; i < samples.length; i++) {
@@ -423,7 +405,6 @@ export function useSpeechTranscription({
         lastVoiceDetectedAtRef.current = now;
         if (!isCapturingSpeechRef.current) {
           isCapturingSpeechRef.current = true;
-          // Prepend pre-roll so the first syllable isn't clipped
           speechChunksRef.current = [...preRollChunksRef.current];
           speechSamplesCountRef.current = preRollChunksRef.current.reduce(
             (acc, c) => acc + c.length,
@@ -433,16 +414,15 @@ export function useSpeechTranscription({
         speechChunksRef.current.push(copy);
         speechSamplesCountRef.current += copy.length;
 
-        // Flush max 5.5s segments for continuous responsiveness
-        if (speechSamplesCountRef.current >= 16000 * 5.5) {
-          flushVadBuffer();
+        if (speechSamplesCountRef.current >= 16000 * 6) {
+          flushVadBufferToWhisper();
         }
       } else if (isCapturingSpeechRef.current) {
         speechChunksRef.current.push(copy);
         speechSamplesCountRef.current += copy.length;
 
         if (now - lastVoiceDetectedAtRef.current >= 700) {
-          flushVadBuffer();
+          flushVadBufferToWhisper();
         }
       } else {
         preRollChunksRef.current.push(copy);
@@ -451,7 +431,7 @@ export function useSpeechTranscription({
         }
       }
     },
-    [flushVadBuffer, isSpeechAudioRef, isVisuallySpeakingRef]
+    [flushVadBufferToWhisper, isSpeechAudioRef, isVisuallySpeakingRef]
   );
 
   const flushPendingInterim = useCallback(() => {
@@ -467,17 +447,11 @@ export function useSpeechTranscription({
     if (!isActive) {
       flushPendingInterim();
       if (isCapturingSpeechRef.current) {
-        flushVadBuffer();
+        flushVadBufferToWhisper();
       }
       setConnectionState("idle");
       setErrorMessage(null);
       fatalErrorRef.current = false;
-      wsReadyRef.current = false;
-      useVadChunkFallbackRef.current = false;
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -489,113 +463,14 @@ export function useSpeechTranscription({
       return;
     }
 
-    let disposed = false;
-
-    // ENGINE 1: smart-auto (Gemini Live WebSocket + MediaPipe VAD WAV fallback)
-    if (engine === "smart-auto") {
-      if (!geminiConfigured) {
-        if (isWebSpeechSupported() && onAutoSwitchEngine) {
-          onAutoSwitchEngine(
-            "web-speech",
-            "تم التبديل إلى محرك المتصفح المحلي."
-          );
-        } else {
-          setConnectionState("error");
-          setErrorMessage("مفتاح الخادم غير مهيأ حالياً.");
-        }
-        return;
-      }
-
-      setConnectionState("connecting");
+    if (engine === "whisper-local") {
       setErrorMessage(null);
-      wsReadyRef.current = false;
-      useVadChunkFallbackRef.current = false;
-
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${protocol}//${window.location.host}/ws/transcribe?lang=${encodeURIComponent(
-        language
-      )}`;
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
-      // If WebSocket doesn't confirm ready within 3s, switch smoothly to MediaPipe VAD WAV mode
-      const wsTimeout = window.setTimeout(() => {
-        if (!disposed && !wsReadyRef.current) {
-          useVadChunkFallbackRef.current = true;
-          setConnectionState("listening");
-        }
-      }, 3000);
-
-      ws.onmessage = (event) => {
-        if (disposed) return;
-        try {
-          const payload = JSON.parse(event.data as string) as {
-            ready?: boolean;
-            interimTranscript?: string;
-            transcript?: string;
-            error?: string;
-          };
-
-          if (payload.ready) {
-            window.clearTimeout(wsTimeout);
-            wsReadyRef.current = true;
-            useVadChunkFallbackRef.current = false;
-            setConnectionState("listening");
-            setErrorMessage(null);
-          }
-
-          if (typeof payload.interimTranscript === "string") {
-            latestInterimRef.current = payload.interimTranscript;
-            setInterimText(payload.interimTranscript);
-          }
-
-          if (typeof payload.transcript === "string" && payload.transcript.trim()) {
-            latestInterimRef.current = "";
-            setInterimText("");
-            handleFinalPhrase(payload.transcript, 96);
-          }
-
-          if (payload.error) {
-            window.clearTimeout(wsTimeout);
-            wsReadyRef.current = false;
-            useVadChunkFallbackRef.current = true;
-            setConnectionState("listening");
-          }
-        } catch {
-          // Ignore malformed WS message
-        }
-      };
-
-      ws.onerror = () => {
-        if (disposed) return;
-        window.clearTimeout(wsTimeout);
-        wsReadyRef.current = false;
-        useVadChunkFallbackRef.current = true;
-        setConnectionState("listening");
-      };
-
-      ws.onclose = () => {
-        if (disposed) return;
-        window.clearTimeout(wsTimeout);
-        wsReadyRef.current = false;
-        if (isActiveRef.current && engineRef.current === "smart-auto") {
-          useVadChunkFallbackRef.current = true;
-          setConnectionState("listening");
-        }
-      };
-
-      return () => {
-        disposed = true;
-        window.clearTimeout(wsTimeout);
-        wsReadyRef.current = false;
-        ws.close();
-        if (wsRef.current === ws) {
-          wsRef.current = null;
-        }
-      };
+      ensureWhisperWorker();
+      setConnectionState(whisperReady ? "listening" : "connecting");
+      return;
     }
 
-    // ENGINE 2: Browser Web Speech API (with automatic recovery if blocked in iframe)
+    // Engine 2: Free Browser Web Speech API (with automatic switch to Whisper if blocked)
     const win = window as unknown as {
       SpeechRecognition?: SpeechRecognitionCtor;
       webkitSpeechRecognition?: SpeechRecognitionCtor;
@@ -603,18 +478,14 @@ export function useSpeechTranscription({
     const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
 
     if (!Ctor) {
-      if (geminiConfigured && onAutoSwitchEngine) {
-        onAutoSwitchEngine(
-          "smart-auto",
-          "المتصفح لا يدعم التعرف المحلي، تم التبديل للتحويل الذكي."
-        );
-      } else {
-        setConnectionState("error");
-        setErrorMessage("المتصفح الحالي لا يدعم Web Speech API.");
-      }
+      onAutoSwitchEngine?.(
+        "whisper-local",
+        "المتصفح الحالي لا يدعم Web Speech API، تم التحويل لمحرك Whisper المحلي المجاني."
+      );
       return;
     }
 
+    let disposed = false;
     let restartTimer: number | null = null;
     let abortedCount = 0;
     let receivedAnyResult = false;
@@ -629,27 +500,23 @@ export function useSpeechTranscription({
     recognition.lang = language;
     recognitionRef.current = recognition;
 
-    // Watchdog: if user is visibly speaking on MediaPipe for 5s and Web Speech emits nothing,
-    // Web Speech is likely blocked by iframe/permissions -> auto-switch to smart-auto!
     const watchdogTimer = window.setInterval(() => {
       if (disposed || receivedAnyResult) return;
       const recentlySpoke =
         (lastLipActiveAtRef.current > 0 &&
-          Date.now() - lastLipActiveAtRef.current < 2500) ||
+          Date.now() - lastLipActiveAtRef.current < 2600) ||
         (lastSpeechAudioAtRef.current > 0 &&
-          Date.now() - lastSpeechAudioAtRef.current < 2500);
-      if (recentlySpoke && abortedCount >= 1 && geminiConfigured && onAutoSwitchEngine) {
-        onAutoSwitchEngine(
-          "smart-auto",
-          "تم التحويل تلقائياً للمحرك الذكي لأن المتصفح قيّد الاستماع المباشر في هذه النافذة."
+          Date.now() - lastSpeechAudioAtRef.current < 2600);
+      if (recentlySpoke && abortedCount >= 1) {
+        onAutoSwitchEngine?.(
+          "whisper-local",
+          "تم التبديل تلقائياً إلى Whisper المحلي المجاني لأن هذه النافذة تقيد محرك المتصفح."
         );
       }
     }, 2500);
 
     recognition.onstart = () => {
-      if (!disposed) {
-        setConnectionState("listening");
-      }
+      if (!disposed) setConnectionState("listening");
     };
 
     recognition.onspeechstart = () => {
@@ -697,16 +564,14 @@ export function useSpeechTranscription({
 
     recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
       if (disposed) return;
-      if (event.error === "no-speech") {
-        return;
-      }
+      if (event.error === "no-speech") return;
       if (event.error === "aborted") {
         abortedCount += 1;
-        if (abortedCount >= 2 && geminiConfigured && onAutoSwitchEngine) {
+        if (abortedCount >= 2) {
           fatalErrorRef.current = true;
-          onAutoSwitchEngine(
-            "smart-auto",
-            "تم التحويل تلقائياً للمحرك الذكي لضمان استمرار تحويل الكلام إلى نص."
+          onAutoSwitchEngine?.(
+            "whisper-local",
+            "تم التحويل تلقائياً إلى Whisper المحلي المجاني لتعذر الاستماع المباشر في هذه النافذة."
           );
         }
         return;
@@ -717,17 +582,10 @@ export function useSpeechTranscription({
         event.error === "network"
       ) {
         fatalErrorRef.current = true;
-        if (geminiConfigured && onAutoSwitchEngine) {
-          onAutoSwitchEngine(
-            "smart-auto",
-            "تم التحويل تلقائياً للمحرك الذكي لأن المتصفح منع محرك الويب في هذه النافذة."
-          );
-        } else {
-          setConnectionState("error");
-          setErrorMessage(
-            "تعذر تشغيل محرك المتصفح في هذه النافذة (خطأ: " + event.error + ")."
-          );
-        }
+        onAutoSwitchEngine?.(
+          "whisper-local",
+          "تم التحويل تلقائياً إلى Whisper المحلي المجاني لعدم إتاحة خدمة المتصفح هنا."
+        );
         return;
       }
       if (event.error === "audio-capture") {
@@ -739,14 +597,17 @@ export function useSpeechTranscription({
     recognition.onend = () => {
       if (disposed) return;
       flushPendingInterim();
-
-      if (isActiveRef.current && !fatalErrorRef.current && engineRef.current === "web-speech") {
+      if (
+        isActiveRef.current &&
+        !fatalErrorRef.current &&
+        engineRef.current === "web-speech"
+      ) {
         restartTimer = window.setTimeout(() => {
           if (!disposed && isActiveRef.current && !fatalErrorRef.current) {
             try {
               recognition.start();
             } catch {
-              // Ignore if already running
+              // Ignore
             }
           }
         }, 160);
@@ -756,20 +617,16 @@ export function useSpeechTranscription({
     try {
       recognition.start();
     } catch {
-      if (geminiConfigured && onAutoSwitchEngine) {
-        onAutoSwitchEngine("smart-auto", "تم التبديل تلقائياً للمحرك الذكي.");
-      } else {
-        setConnectionState("error");
-        setErrorMessage("تعذر تشغيل التعرف الصوتي للمتصفح.");
-      }
+      onAutoSwitchEngine?.(
+        "whisper-local",
+        "تم التحويل تلقائياً إلى Whisper المحلي المجاني."
+      );
     }
 
     return () => {
       disposed = true;
       window.clearInterval(watchdogTimer);
-      if (restartTimer !== null) {
-        window.clearTimeout(restartTimer);
-      }
+      if (restartTimer !== null) window.clearTimeout(restartTimer);
       try {
         recognition.stop();
       } catch {
@@ -782,12 +639,13 @@ export function useSpeechTranscription({
   }, [
     isActive,
     engine,
-    geminiConfigured,
     language,
     restartToken,
+    whisperReady,
+    ensureWhisperWorker,
     handleFinalPhrase,
     flushPendingInterim,
-    flushVadBuffer,
+    flushVadBufferToWhisper,
     lastLipActiveAtRef,
     lastSpeechAudioAtRef,
     onAutoSwitchEngine,
@@ -837,6 +695,9 @@ export function useSpeechTranscription({
     filteredSnippets,
     lastVerificationNote,
     isProcessingChunk,
+    whisperProgress,
+    whisperReady,
+    whisperDevice,
     handleAudioSamples16k,
     clearTranscript,
     restoreFilteredSnippet,

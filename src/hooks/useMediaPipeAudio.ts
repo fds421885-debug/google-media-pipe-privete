@@ -95,10 +95,12 @@ export function useMediaPipeAudio({
         return;
       }
       try {
-        const audio = await FilesetResolver.forAudioTasks("/mediapipe-wasm/audio");
+        const audioWasmUrl = new URL("mediapipe-wasm/audio", document.baseURI).href;
+        const yamnetUrl = new URL("mediapipe-models/yamnet.tflite", document.baseURI).href;
+        const audio = await FilesetResolver.forAudioTasks(audioWasmUrl);
         const classifier = await AudioClassifier.createFromOptions(audio, {
           baseOptions: {
-            modelAssetPath: "/api/mediapipe-models/yamnet.tflite",
+            modelAssetPath: yamnetUrl,
           },
           maxResults: 3,
         });

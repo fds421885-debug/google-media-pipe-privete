@@ -20,7 +20,6 @@ import {
 interface TranscriptPanelProps {
   isActive: boolean;
   engine: TranscriptionEngine;
-  geminiConfigured: boolean;
   webSpeechSupported: boolean;
   language: string;
   requireLipSync: boolean;
@@ -28,6 +27,9 @@ interface TranscriptPanelProps {
   enableVoiceCommands: boolean;
   connectionState: "idle" | "connecting" | "listening" | "error";
   isProcessingChunk: boolean;
+  whisperProgress: number | null;
+  whisperReady: boolean;
+  whisperDevice: "webgpu" | "wasm" | null;
   errorMessage: string | null;
   lastVerificationNote: string | null;
   filteredSnippets: string[];
@@ -49,7 +51,6 @@ interface TranscriptPanelProps {
 export function TranscriptPanel({
   isActive,
   engine,
-  geminiConfigured,
   webSpeechSupported,
   language,
   requireLipSync,
@@ -57,6 +58,9 @@ export function TranscriptPanel({
   enableVoiceCommands,
   connectionState,
   isProcessingChunk,
+  whisperProgress,
+  whisperReady,
+  whisperDevice,
   errorMessage,
   lastVerificationNote,
   filteredSnippets,
@@ -134,6 +138,22 @@ export function TranscriptPanel({
     setEditingId(null);
   };
 
+  const statusText = !isActive
+    ? "مجاني بالكامل 100% بدون أي API · جاهز للبدء"
+    : engine === "whisper-local" && whisperProgress !== null
+    ? `جاري تحميل نموذج Whisper المحلي لأول مرة (${whisperProgress}%)...`
+    : isProcessingChunk
+    ? "جاري تحليل الصوت محلياً وتحويله إلى نص..."
+    : connectionState === "connecting"
+    ? "جاري تهيئة المحرك المحلي..."
+    : connectionState === "listening"
+    ? whisperReady && engine === "whisper-local"
+      ? `يستمع محلياً (${whisperDevice === "webgpu" ? "WebGPU" : "WASM"}) · بدون API`
+      : "يستمع محلياً في المتصفح · بدون API"
+    : connectionState === "error"
+    ? "تعذر الاستماع — راجع التنبيه"
+    : "متوقف";
+
   return (
     <section
       aria-label="لوحة تحويل الكلام إلى نص"
@@ -146,19 +166,7 @@ export function TranscriptPanel({
             <h2 className="font-display text-base font-bold text-slate-900">
               النص الذكي المباشر
             </h2>
-            <p className="text-xs text-slate-500">
-              {!isActive
-                ? "جاهز للاستماع والتحويل الفوري عند فتح الكاميرا"
-                : connectionState === "connecting"
-                ? "جاري تهيئة الاستماع..."
-                : isProcessingChunk
-                ? "جاري تحويل العبارة المنطوقة إلى نص..."
-                : connectionState === "listening"
-                ? "يستمع الآن ويحوّل كلامك فوراً"
-                : connectionState === "error"
-                ? "تعذر الاستماع — راجع التنبيه"
-                : "متوقف"}
-            </p>
+            <p className="text-xs text-slate-500">{statusText}</p>
           </div>
 
           <select
@@ -175,19 +183,18 @@ export function TranscriptPanel({
           </select>
         </div>
 
-        {/* Engine Segmented Selector */}
+        {/* 100% Free Local Engine Switcher */}
         <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
           <button
             type="button"
-            disabled={!geminiConfigured}
-            onClick={() => onChangeEngine("smart-auto")}
+            onClick={() => onChangeEngine("whisper-local")}
             className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap truncate cursor-pointer ${
-              engine === "smart-auto"
+              engine === "whisper-local"
                 ? "bg-white text-slate-900 shadow-xs"
                 : "text-slate-600 hover:text-slate-900"
-            } disabled:opacity-45 disabled:cursor-not-allowed`}
+            }`}
           >
-            المحرك الذكي (شامل)
+            Whisper المحلي (شامل)
           </button>
           <button
             type="button"
@@ -199,9 +206,27 @@ export function TranscriptPanel({
                 : "text-slate-600 hover:text-slate-900"
             } disabled:opacity-45 disabled:cursor-not-allowed`}
           >
-            محرك المتصفح المحلي
+            محرك المتصفح السريع
           </button>
         </div>
+
+        {/* First-time Whisper model download progress bar */}
+        {engine === "whisper-local" && whisperProgress !== null && (
+          <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+            <div className="flex items-center justify-between text-xs text-slate-700">
+              <span>تحميل نموذج الصوت المحلي (يُحفظ في المتصفح للمرات القادمة)</span>
+              <span className="font-mono tabular-nums font-semibold">
+                {whisperProgress}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className="h-full bg-teal-600 transition-all duration-150"
+                style={{ width: `${whisperProgress}%` }}
+              />
+            </div>
+          </div>
+        )}
 
         {/* Smart MediaPipe Intelligence Toggles */}
         <div className="flex flex-wrap items-center gap-1.5">
@@ -283,12 +308,14 @@ export function TranscriptPanel({
           <div className="flex h-full min-h-[260px] flex-col items-center justify-center text-center px-4">
             <p className="text-sm font-medium text-slate-700">
               {isActive
-                ? "تحدث الآن أمام الكاميرا بوضوح..."
-                : "سيظهر كلامك هنا لحظياً فور فتح الكاميرا"}
+                ? whisperProgress !== null
+                  ? "بمجرد اكتمال تحميل النموذج يمكنك التحدث وسيتعرف على كلامك محلياً..."
+                  : "تحدث الآن أمام الكاميرا بوضوح..."
+                : "سيظهر كلامك هنا مجاناً بالكامل فور فتح الكاميرا"}
             </p>
             <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-slate-500">
-              يدمج بين تتبع الشفاه والصوت من MediaPipe والتعرف الذكي على
-              العربية والإنجليزية مع الترقيم التلقائي.
+              يعمل بالكامل داخل المتصفح عبر MediaPipe + Whisper بدون أي API
+              خارجي أو مفاتيح مدفوعة.
             </p>
           </div>
         ) : (
@@ -395,7 +422,7 @@ export function TranscriptPanel({
                 <div className="mb-1 text-xs font-medium text-teal-800">
                   {interimText.trim()
                     ? "يُكتب الآن مباشرة..."
-                    : "جاري تفريغ الصوت إلى نص..."}
+                    : "جاري تفريغ الصوت محلياً..."}
                 </div>
                 {interimText.trim() && (
                   <p

@@ -83,11 +83,14 @@ export function useMediaPipeVision({
       }
 
       setMetrics((prev) => ({ ...prev, loading: true, error: null }));
+      const visionWasmUrl = new URL("mediapipe-wasm/vision", document.baseURI).href;
+      const faceModelUrl = new URL("mediapipe-models/face_landmarker.task", document.baseURI).href;
+
       try {
-        const vision = await FilesetResolver.forVisionTasks("/mediapipe-wasm/vision");
+        const vision = await FilesetResolver.forVisionTasks(visionWasmUrl);
         const landmarker = await FaceLandmarker.createFromOptions(vision, {
           baseOptions: {
-            modelAssetPath: "/api/mediapipe-models/face_landmarker.task",
+            modelAssetPath: faceModelUrl,
             delegate: "GPU",
           },
           runningMode: "VIDEO",
@@ -108,10 +111,10 @@ export function useMediaPipeVision({
         setMetrics((prev) => ({ ...prev, ready: true, loading: false, error: null }));
       } catch (gpuErr) {
         try {
-          const vision = await FilesetResolver.forVisionTasks("/mediapipe-wasm/vision");
+          const vision = await FilesetResolver.forVisionTasks(visionWasmUrl);
           const landmarker = await FaceLandmarker.createFromOptions(vision, {
             baseOptions: {
-              modelAssetPath: "/api/mediapipe-models/face_landmarker.task",
+              modelAssetPath: faceModelUrl,
               delegate: "CPU",
             },
             runningMode: "VIDEO",
