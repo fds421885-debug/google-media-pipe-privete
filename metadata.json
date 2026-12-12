@@ -1,0 +1,6 @@
+{
+  "name": "بصيرة الصوت - MediaPipe",
+  "description": "استوديو فوري لتحويل الكلام إلى نص مع فتح الكاميرا وتتبع الوجه والشفاه باستخدام تقنية Google MediaPipe و Gemini Live.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
