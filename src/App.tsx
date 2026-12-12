@@ -33,6 +33,7 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
   const audioSamplesForwardRef = useRef<((samples: Float32Array) => void) | null>(
     null
   );
@@ -50,7 +51,17 @@ export default function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
 
   const webSpeechAvailable = useMemo(() => isWebSpeechSupported(), []);
-  const [engine, setEngine] = useState<TranscriptionEngine>("whisper-local");
+  const isInIframe = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.self !== window.top;
+    } catch {
+      return true;
+    }
+  }, []);
+  const [engine, setEngine] = useState<TranscriptionEngine>(() =>
+    isWebSpeechSupported() ? "web-speech" : "whisper-local"
+  );
   const [language, setLanguage] = useState<string>("ar-EG");
   const [requireLipSync, setRequireLipSync] = useState<boolean>(false);
   const [smartPunctuation, setSmartPunctuation] = useState<boolean>(true);
@@ -101,6 +112,7 @@ export default function App() {
     useMediaPipeAudio({
       stream,
       isActive,
+      audioContextRef: audioCtxRef,
       onAudioSamples16k: forwardAudioSamples,
     });
 
@@ -130,10 +142,13 @@ export default function App() {
     filteredNoiseCount,
     filteredSnippets,
     lastVerificationNote,
+    isCapturingSpeech,
     isProcessingChunk,
     whisperProgress,
     whisperReady,
     whisperDevice,
+    prepareSpeechOnUserGesture,
+    stopCurrentWebSpeech,
     handleAudioSamples16k,
     clearTranscript,
     restoreFilteredSnippet,
@@ -163,6 +178,7 @@ export default function App() {
   }, [handleAudioSamples16k]);
 
   const stopMediaStream = useCallback(() => {
+    stopCurrentWebSpeech();
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -172,7 +188,7 @@ export default function App() {
     }
     setStream(null);
     setIsActive(false);
-  }, []);
+  }, [stopCurrentWebSpeech]);
 
   const startSession = useCallback(
     async (overrideDeviceId?: string) => {
@@ -180,6 +196,30 @@ export default function App() {
       setIsStarting(true);
       setCameraError(null);
       setSwitchNotice(null);
+
+      // Unlock AudioContext & start Web Speech synchronously inside the click gesture
+      try {
+        if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext })
+              .webkitAudioContext;
+          try {
+            audioCtxRef.current = new AudioCtx({ sampleRate: 16000 });
+          } catch {
+            audioCtxRef.current = new AudioCtx();
+          }
+        }
+        if (audioCtxRef.current.state === "suspended") {
+          audioCtxRef.current.resume().catch(() => {});
+        }
+      } catch {
+        // Ignore AudioContext pre-unlock errors
+      }
+
+      if (engine === "web-speech") {
+        prepareSpeechOnUserGesture();
+      }
 
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
@@ -242,13 +282,22 @@ export default function App() {
         setIsStarting(false);
       }
     },
-    [isStarting, selectedDeviceId, stopMediaStream]
+    [
+      engine,
+      isStarting,
+      prepareSpeechOnUserGesture,
+      selectedDeviceId,
+      stopMediaStream,
+    ]
   );
 
   useEffect(() => {
     return () => {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
+        audioCtxRef.current.close().catch(() => {});
       }
     };
   }, []);
@@ -374,6 +423,7 @@ export default function App() {
           <div className="lg:col-span-5">
             <TranscriptPanel
               isActive={isActive}
+              isInIframe={isInIframe}
               engine={engine}
               webSpeechSupported={webSpeechAvailable}
               language={language}
@@ -381,6 +431,7 @@ export default function App() {
               smartPunctuation={smartPunctuation}
               enableVoiceCommands={enableVoiceCommands}
               connectionState={connectionState}
+              isCapturingSpeech={isCapturingSpeech}
               isProcessingChunk={isProcessingChunk}
               whisperProgress={whisperProgress}
               whisperReady={whisperReady}

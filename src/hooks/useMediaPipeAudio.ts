@@ -5,6 +5,7 @@ import type { MediaPipeAudioMetrics } from "../types/studio";
 interface UseMediaPipeAudioOptions {
   stream: MediaStream | null;
   isActive: boolean;
+  audioContextRef?: React.RefObject<AudioContext | null>;
   onAudioSamples16k?: (samples: Float32Array) => void;
 }
 
@@ -66,6 +67,7 @@ function downsampleTo16k(input: Float32Array, inputSampleRate: number): Float32A
 export function useMediaPipeAudio({
   stream,
   isActive,
+  audioContextRef,
   onAudioSamples16k,
 }: UseMediaPipeAudioOptions) {
   const [audioMetrics, setAudioMetrics] =
@@ -154,7 +156,16 @@ export function useMediaPipeAudio({
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext })
         .webkitAudioContext;
-    const audioCtx = new AudioCtx({ sampleRate: 16000 });
+    let ownsAudioCtx = false;
+    let audioCtx = audioContextRef?.current ?? null;
+    if (!audioCtx || audioCtx.state === "closed") {
+      try {
+        audioCtx = new AudioCtx({ sampleRate: 16000 });
+      } catch {
+        audioCtx = new AudioCtx();
+      }
+      ownsAudioCtx = true;
+    }
     if (audioCtx.state === "suspended") {
       audioCtx.resume().catch(() => {});
     }
@@ -267,12 +278,14 @@ export function useMediaPipeAudio({
         analyser.disconnect();
         source.disconnect();
         silentGain.disconnect();
-        audioCtx.close();
+        if (ownsAudioCtx) {
+          audioCtx.close();
+        }
       } catch {
         // Ignore cleanup errors
       }
     };
-  }, [isActive, stream]);
+  }, [isActive, stream, audioContextRef]);
 
   return { audioMetrics, lastSpeechAudioAtRef, isSpeechAudioRef };
 }

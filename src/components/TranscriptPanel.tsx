@@ -19,6 +19,7 @@ import {
 
 interface TranscriptPanelProps {
   isActive: boolean;
+  isInIframe: boolean;
   engine: TranscriptionEngine;
   webSpeechSupported: boolean;
   language: string;
@@ -26,6 +27,7 @@ interface TranscriptPanelProps {
   smartPunctuation: boolean;
   enableVoiceCommands: boolean;
   connectionState: "idle" | "connecting" | "listening" | "error";
+  isCapturingSpeech: boolean;
   isProcessingChunk: boolean;
   whisperProgress: number | null;
   whisperReady: boolean;
@@ -50,6 +52,7 @@ interface TranscriptPanelProps {
 
 export function TranscriptPanel({
   isActive,
+  isInIframe,
   engine,
   webSpeechSupported,
   language,
@@ -57,6 +60,7 @@ export function TranscriptPanel({
   smartPunctuation,
   enableVoiceCommands,
   connectionState,
+  isCapturingSpeech,
   isProcessingChunk,
   whisperProgress,
   whisperReady,
@@ -86,7 +90,7 @@ export function TranscriptPanel({
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }, [segments.length, interimText, isProcessingChunk]);
+  }, [segments.length, interimText, isCapturingSpeech, isProcessingChunk]);
 
   const fullText = [
     ...segments.map((s) => (s.isLineBreak ? "\n" : s.text)),
@@ -142,12 +146,16 @@ export function TranscriptPanel({
     ? "مجاني بالكامل 100% بدون أي API · جاهز للبدء"
     : engine === "whisper-local" && whisperProgress !== null
     ? `جاري تحميل نموذج Whisper المحلي لأول مرة (${whisperProgress}%)...`
+    : isCapturingSpeech
+    ? "يلتقط كلامك الآن..."
     : isProcessingChunk
-    ? "جاري تحليل الصوت محلياً وتحويله إلى نص..."
+    ? "جاري كتابة الجملة محلياً..."
     : connectionState === "connecting"
-    ? "جاري تهيئة المحرك المحلي..."
+    ? "جاري تشغيل الاستماع المباشر..."
     : connectionState === "listening"
-    ? whisperReady && engine === "whisper-local"
+    ? engine === "web-speech"
+      ? "يستمع مباشرة كلمة بكلمة · مجاني وبدون API"
+      : whisperReady
       ? `يستمع محلياً (${whisperDevice === "webgpu" ? "WebGPU" : "WASM"}) · بدون API`
       : "يستمع محلياً في المتصفح · بدون API"
     : connectionState === "error"
@@ -187,17 +195,6 @@ export function TranscriptPanel({
         <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
           <button
             type="button"
-            onClick={() => onChangeEngine("whisper-local")}
-            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap truncate cursor-pointer ${
-              engine === "whisper-local"
-                ? "bg-white text-slate-900 shadow-xs"
-                : "text-slate-600 hover:text-slate-900"
-            }`}
-          >
-            Whisper المحلي (شامل)
-          </button>
-          <button
-            type="button"
             disabled={!webSpeechSupported}
             onClick={() => onChangeEngine("web-speech")}
             className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap truncate cursor-pointer ${
@@ -206,7 +203,18 @@ export function TranscriptPanel({
                 : "text-slate-600 hover:text-slate-900"
             } disabled:opacity-45 disabled:cursor-not-allowed`}
           >
-            محرك المتصفح السريع
+            محرك المتصفح الفوري (مباشر)
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeEngine("whisper-local")}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap truncate cursor-pointer ${
+              engine === "whisper-local"
+                ? "bg-white text-slate-900 shadow-xs"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            Whisper المحلي (شامل)
           </button>
         </div>
 
@@ -273,11 +281,21 @@ export function TranscriptPanel({
         {lastVerificationNote && (
           <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 space-y-1.5">
             <p>{lastVerificationNote}</p>
+            {isInIframe && webSpeechSupported && typeof window !== "undefined" && (
+              <a
+                href={window.location.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-block font-semibold text-teal-800 underline hover:text-teal-950"
+              >
+                فتح في نافذة مستقلة للتعرف الفوري كلمة بكلمة
+              </a>
+            )}
             {filteredSnippets.length > 0 && (
               <button
                 type="button"
                 onClick={() => onRestoreSnippet(filteredSnippets[0])}
-                className="font-semibold text-teal-800 underline hover:text-teal-950 cursor-pointer"
+                className="block font-semibold text-teal-800 underline hover:text-teal-950 cursor-pointer"
               >
                 إضافة «{filteredSnippets[0]}» للنص
               </button>
@@ -304,18 +322,21 @@ export function TranscriptPanel({
 
       {/* Live Transcript Stream */}
       <div className="flex-1 overflow-y-auto px-4 py-3 min-h-[300px] max-h-[460px]">
-        {segments.length === 0 && !interimText.trim() && !isProcessingChunk ? (
+        {segments.length === 0 &&
+        !interimText.trim() &&
+        !isCapturingSpeech &&
+        !isProcessingChunk ? (
           <div className="flex h-full min-h-[260px] flex-col items-center justify-center text-center px-4">
             <p className="text-sm font-medium text-slate-700">
               {isActive
-                ? whisperProgress !== null
+                ? engine === "whisper-local" && whisperProgress !== null
                   ? "بمجرد اكتمال تحميل النموذج يمكنك التحدث وسيتعرف على كلامك محلياً..."
-                  : "تحدث الآن أمام الكاميرا بوضوح..."
-                : "سيظهر كلامك هنا مجاناً بالكامل فور فتح الكاميرا"}
+                  : "تحدث الآن أمام الكاميرا وسيظهر الكلام مباشرة..."
+                : "سيظهر كلامك هنا مباشرة فور فتح الكاميرا والحديث"}
             </p>
             <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-slate-500">
-              يعمل بالكامل داخل المتصفح عبر MediaPipe + Whisper بدون أي API
-              خارجي أو مفاتيح مدفوعة.
+              يعمل مجاناً بالكامل 100% بدون أي API، مع تتبع الشفاه عبر Google
+              MediaPipe.
             </p>
           </div>
         ) : (
@@ -417,12 +438,14 @@ export function TranscriptPanel({
               )
             )}
 
-            {(interimText.trim() || isProcessingChunk) && (
+            {(interimText.trim() || isCapturingSpeech || isProcessingChunk) && (
               <div className="mt-2 rounded-lg border border-teal-200 bg-teal-50/70 px-3 py-2.5">
                 <div className="mb-1 text-xs font-medium text-teal-800">
                   {interimText.trim()
                     ? "يُكتب الآن مباشرة..."
-                    : "جاري تفريغ الصوت محلياً..."}
+                    : isCapturingSpeech
+                    ? "يلتقط صوتك الآن..."
+                    : "جاري تفريغ الجملة محلياً..."}
                 </div>
                 {interimText.trim() && (
                   <p

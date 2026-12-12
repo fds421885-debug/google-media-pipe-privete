@@ -22,6 +22,7 @@ const HALLUCINATION_PATTERNS = [
   /^اشتركوا في القناة/i,
   /^شكرا للمشاهدة/i,
   /^ترجمة/i,
+  /^موسيقى$/i,
 ];
 
 function isCleanSpeechOutput(text: string): boolean {
@@ -42,11 +43,18 @@ async function getTranscriber(): Promise<TranscriberFn> {
       file?: string;
       progress?: number;
     }) => {
+      if (info.status === "progress_total" && typeof info.progress === "number") {
+        self.postMessage({
+          type: "loading",
+          progress: Math.min(99, Math.max(1, Math.round(info.progress))),
+        });
+        return;
+      }
       if (info.status === "progress" && info.file && typeof info.progress === "number") {
         fileProgressMap.set(info.file, info.progress);
         let sum = 0;
         for (const v of fileProgressMap.values()) sum += v;
-        const avg = Math.min(99, Math.round(sum / Math.max(1, fileProgressMap.size)));
+        const avg = Math.min(99, Math.max(1, Math.round(sum / Math.max(1, fileProgressMap.size))));
         self.postMessage({
           type: "loading",
           progress: avg,
@@ -96,6 +104,7 @@ self.onmessage = async (
   event: MessageEvent<{
     type: "init" | "transcribe";
     id?: string;
+    isPartial?: boolean;
     audio?: Float32Array;
     language?: string;
   }>
@@ -117,8 +126,7 @@ self.onmessage = async (
       const result = await transcriber(msg.audio, {
         language: msg.language || "arabic",
         task: "transcribe",
-        chunk_length_s: 30,
-        stride_length_s: 5,
+        return_timestamps: false,
       });
 
       const rawText = Array.isArray(result)
@@ -129,12 +137,14 @@ self.onmessage = async (
       self.postMessage({
         type: "result",
         id: msg.id,
+        isPartial: Boolean(msg.isPartial),
         text: isCleanSpeechOutput(cleaned) ? cleaned : "",
       });
     } catch (err) {
       self.postMessage({
         type: "error",
         id: msg.id,
+        isPartial: Boolean(msg.isPartial),
         error:
           err instanceof Error
             ? err.message

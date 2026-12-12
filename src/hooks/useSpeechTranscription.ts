@@ -44,6 +44,7 @@ interface SpeechRecognitionInstance {
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 }
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
@@ -55,6 +56,15 @@ export function isWebSpeechSupported(): boolean {
     webkitSpeechRecognition?: SpeechRecognitionCtor;
   };
   return Boolean(win.SpeechRecognition || win.webkitSpeechRecognition);
+}
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === "undefined") return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
 }
 
 function formatNowTime(): string {
@@ -123,6 +133,7 @@ export function useSpeechTranscription({
   const [lastVerificationNote, setLastVerificationNote] = useState<string | null>(
     null
   );
+  const [isCapturingSpeech, setIsCapturingSpeech] = useState(false);
   const [isProcessingChunk, setIsProcessingChunk] = useState(false);
   const [whisperProgress, setWhisperProgress] = useState<number | null>(null);
   const [whisperReady, setWhisperReady] = useState(false);
@@ -133,6 +144,9 @@ export function useSpeechTranscription({
 
   const workerRef = useRef<Worker | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const recognitionCleanupRef = useRef<(() => void) | null>(null);
+  const recognitionLangRef = useRef<string>("");
+  const recognitionPrestartedRef = useRef<boolean>(false);
 
   const isActiveRef = useRef(isActive);
   const engineRef = useRef(engine);
@@ -143,14 +157,18 @@ export function useSpeechTranscription({
   const segmentsRef = useRef(segments);
   const latestInterimRef = useRef<string>("");
   const fatalErrorRef = useRef<boolean>(false);
+  const whisperReadyRef = useRef<boolean>(false);
 
-  // MediaPipe VAD audio chunking buffers for local Whisper
+  // Adaptive MediaPipe VAD buffers for local Whisper
   const preRollChunksRef = useRef<Float32Array[]>([]);
   const speechChunksRef = useRef<Float32Array[]>([]);
   const speechSamplesCountRef = useRef<number>(0);
   const isCapturingSpeechRef = useRef<boolean>(false);
   const lastVoiceDetectedAtRef = useRef<number>(0);
+  const lastPartialSentAtRef = useRef<number>(0);
+  const noiseFloorRef = useRef<number>(0.004);
   const pendingJobsRef = useRef<number>(0);
+  const partialJobActiveRef = useRef<boolean>(false);
 
   useEffect(() => {
     isActiveRef.current = isActive;
@@ -180,6 +198,10 @@ export function useSpeechTranscription({
     segmentsRef.current = segments;
   }, [segments]);
 
+  useEffect(() => {
+    whisperReadyRef.current = whisperReady;
+  }, [whisperReady]);
+
   const handleFinalPhrase = useCallback(
     (rawText: string, confidence: number, bypassFilter = false) => {
       const cleaned = rawText.trim();
@@ -196,7 +218,12 @@ export function useSpeechTranscription({
         lastSpeechAudioAtRef.current > 0 &&
         now - lastSpeechAudioAtRef.current <= 3800;
 
-      if (!bypassFilter && requireLipSyncRef.current && visionReady && !lipVerified) {
+      if (
+        !bypassFilter &&
+        requireLipSyncRef.current &&
+        visionReady &&
+        !lipVerified
+      ) {
         setFilteredNoiseCount((c) => c + 1);
         setFilteredSnippets((prev) => [cleaned, ...prev].slice(0, 5));
         setLastVerificationNote(
@@ -292,6 +319,15 @@ export function useSpeechTranscription({
     ]
   );
 
+  const flushPendingInterim = useCallback(() => {
+    const pending = latestInterimRef.current.trim();
+    if (pending) {
+      latestInterimRef.current = "";
+      setInterimText("");
+      handleFinalPhrase(pending, 90);
+    }
+  }, [handleFinalPhrase]);
+
   // Initialize & manage local Whisper Web Worker
   const ensureWhisperWorker = useCallback(() => {
     if (workerRef.current) return workerRef.current;
@@ -304,6 +340,7 @@ export function useSpeechTranscription({
     worker.onmessage = (
       event: MessageEvent<{
         type: "loading" | "ready" | "result" | "error";
+        isPartial?: boolean;
         progress?: number;
         device?: "webgpu" | "wasm";
         text?: string;
@@ -313,24 +350,40 @@ export function useSpeechTranscription({
       const msg = event.data;
       if (msg.type === "loading") {
         setWhisperProgress(msg.progress ?? 0);
-        setConnectionState("connecting");
+        if (engineRef.current === "whisper-local") {
+          setConnectionState("connecting");
+        }
       } else if (msg.type === "ready") {
         setWhisperProgress(null);
         setWhisperReady(true);
+        whisperReadyRef.current = true;
         setWhisperDevice(msg.device ?? "wasm");
         if (isActiveRef.current && engineRef.current === "whisper-local") {
           setConnectionState("listening");
           setErrorMessage(null);
         }
       } else if (msg.type === "result") {
+        if (msg.isPartial) {
+          partialJobActiveRef.current = false;
+          if (msg.text && msg.text.trim() && isCapturingSpeechRef.current) {
+            setInterimText(msg.text.trim());
+          }
+          return;
+        }
+
         pendingJobsRef.current = Math.max(0, pendingJobsRef.current - 1);
         if (pendingJobsRef.current === 0) {
           setIsProcessingChunk(false);
         }
+        setInterimText("");
         if (msg.text && msg.text.trim()) {
           handleFinalPhrase(msg.text, 94);
         }
       } else if (msg.type === "error") {
+        if (msg.isPartial) {
+          partialJobActiveRef.current = false;
+          return;
+        }
         pendingJobsRef.current = Math.max(0, pendingJobsRef.current - 1);
         if (pendingJobsRef.current === 0) {
           setIsProcessingChunk(false);
@@ -353,21 +406,50 @@ export function useSpeechTranscription({
     };
   }, []);
 
+  const sendPartialSnapshotToWhisper = useCallback(() => {
+    if (!whisperReadyRef.current || partialJobActiveRef.current) return;
+    if (speechSamplesCountRef.current < 16000 * 1.1) return;
+
+    const merged = mergeFloat32Chunks(speechChunksRef.current);
+    const worker = ensureWhisperWorker();
+    const langMeta = SUPPORTED_LANGUAGES.find(
+      (l) => l.code === languageRef.current
+    );
+    const whisperLang = langMeta?.whisperLang || "arabic";
+
+    partialJobActiveRef.current = true;
+    lastPartialSentAtRef.current = Date.now();
+    worker.postMessage(
+      {
+        type: "transcribe",
+        id: `partial-${Date.now()}`,
+        isPartial: true,
+        audio: merged,
+        language: whisperLang,
+      },
+      [merged.buffer]
+    );
+  }, [ensureWhisperWorker]);
+
   const flushVadBufferToWhisper = useCallback(() => {
     const chunks = speechChunksRef.current;
     const totalSamples = speechSamplesCountRef.current;
     speechChunksRef.current = [];
     speechSamplesCountRef.current = 0;
     isCapturingSpeechRef.current = false;
+    setIsCapturingSpeech(false);
 
-    // Require at least ~350ms of speech audio (5600 samples at 16kHz)
-    if (chunks.length === 0 || totalSamples < 5600) {
+    // Require at least ~300ms of speech audio (4800 samples at 16kHz)
+    if (chunks.length === 0 || totalSamples < 4800) {
+      setInterimText("");
       return;
     }
 
     const merged = mergeFloat32Chunks(chunks);
     const worker = ensureWhisperWorker();
-    const langMeta = SUPPORTED_LANGUAGES.find((l) => l.code === languageRef.current);
+    const langMeta = SUPPORTED_LANGUAGES.find(
+      (l) => l.code === languageRef.current
+    );
     const whisperLang = langMeta?.whisperLang || "arabic";
 
     pendingJobsRef.current += 1;
@@ -376,6 +458,7 @@ export function useSpeechTranscription({
       {
         type: "transcribe",
         id: `${Date.now()}`,
+        isPartial: false,
         audio: merged,
         language: whisperLang,
       },
@@ -395,16 +478,23 @@ export function useSpeechTranscription({
       const rms = Math.sqrt(sumSq / samples.length);
       const copy = new Float32Array(samples);
 
+      const dynamicThreshold = Math.max(0.014, noiseFloorRef.current * 2.35);
       const now = Date.now();
       const voiceActive =
-        rms >= 0.012 ||
-        Boolean(isSpeechAudioRef.current) ||
-        (Boolean(isVisuallySpeakingRef.current) && rms >= 0.006);
+        rms >= dynamicThreshold ||
+        (Boolean(isSpeechAudioRef.current) && rms >= 0.008) ||
+        (Boolean(isVisuallySpeakingRef.current) && rms >= 0.009);
+
+      if (!voiceActive && !isCapturingSpeechRef.current) {
+        noiseFloorRef.current = noiseFloorRef.current * 0.92 + rms * 0.08;
+      }
 
       if (voiceActive) {
         lastVoiceDetectedAtRef.current = now;
         if (!isCapturingSpeechRef.current) {
           isCapturingSpeechRef.current = true;
+          lastPartialSentAtRef.current = now;
+          setIsCapturingSpeech(true);
           speechChunksRef.current = [...preRollChunksRef.current];
           speechSamplesCountRef.current = preRollChunksRef.current.reduce(
             (acc, c) => acc + c.length,
@@ -414,14 +504,18 @@ export function useSpeechTranscription({
         speechChunksRef.current.push(copy);
         speechSamplesCountRef.current += copy.length;
 
-        if (speechSamplesCountRef.current >= 16000 * 6) {
+        if (now - lastPartialSentAtRef.current >= 1650) {
+          sendPartialSnapshotToWhisper();
+        }
+
+        if (speechSamplesCountRef.current >= 16000 * 4.8) {
           flushVadBufferToWhisper();
         }
       } else if (isCapturingSpeechRef.current) {
         speechChunksRef.current.push(copy);
         speechSamplesCountRef.current += copy.length;
 
-        if (now - lastVoiceDetectedAtRef.current >= 700) {
+        if (now - lastVoiceDetectedAtRef.current >= 480) {
           flushVadBufferToWhisper();
         }
       } else {
@@ -431,17 +525,227 @@ export function useSpeechTranscription({
         }
       }
     },
-    [flushVadBufferToWhisper, isSpeechAudioRef, isVisuallySpeakingRef]
+    [
+      flushVadBufferToWhisper,
+      isSpeechAudioRef,
+      isVisuallySpeakingRef,
+      sendPartialSnapshotToWhisper,
+    ]
   );
 
-  const flushPendingInterim = useCallback(() => {
-    const pending = latestInterimRef.current.trim();
-    if (pending) {
-      latestInterimRef.current = "";
-      setInterimText("");
-      handleFinalPhrase(pending, 88);
+  const stopCurrentWebSpeech = useCallback(() => {
+    if (recognitionCleanupRef.current) {
+      recognitionCleanupRef.current();
+      recognitionCleanupRef.current = null;
     }
-  }, [handleFinalPhrase]);
+    recognitionPrestartedRef.current = false;
+    recognitionLangRef.current = "";
+  }, []);
+
+  const launchWebSpeechInstance = useCallback(
+    (targetLang: string, fromUserGesture: boolean): boolean => {
+      const Ctor = getSpeechRecognitionCtor();
+      if (!Ctor) return false;
+
+      stopCurrentWebSpeech();
+
+      let disposed = false;
+      let restartTimer: number | null = null;
+      let abortedCount = 0;
+      let receivedAnyResult = false;
+      fatalErrorRef.current = false;
+      setConnectionState("connecting");
+      setErrorMessage(null);
+
+      const recognition = new Ctor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 3;
+      recognition.lang = targetLang;
+      recognitionRef.current = recognition;
+      recognitionLangRef.current = targetLang;
+      recognitionPrestartedRef.current = fromUserGesture;
+
+      const watchdogTimer = window.setInterval(() => {
+        if (disposed || receivedAnyResult) return;
+        const recentlySpoke =
+          (lastLipActiveAtRef.current > 0 &&
+            Date.now() - lastLipActiveAtRef.current < 2600) ||
+          (lastSpeechAudioAtRef.current > 0 &&
+            Date.now() - lastSpeechAudioAtRef.current < 2600);
+        if (recentlySpoke && abortedCount >= 1) {
+          fatalErrorRef.current = true;
+          onAutoSwitchEngine?.(
+            "whisper-local",
+            "هذه النافذة تمنع خدمة المتصفح الفورية — تم التحويل تلقائياً إلى Whisper المحلي."
+          );
+        }
+      }, 2500);
+
+      recognition.onstart = () => {
+        if (!disposed) {
+          setConnectionState("listening");
+          setErrorMessage(null);
+        }
+      };
+
+      recognition.onspeechstart = () => {
+        if (!disposed) {
+          setConnectionState("listening");
+          setErrorMessage(null);
+        }
+      };
+
+      recognition.onresult = (event: SpeechRecognitionEventLike) => {
+        if (disposed) return;
+        receivedAnyResult = true;
+        abortedCount = 0;
+        setConnectionState("listening");
+        setErrorMessage(null);
+
+        let liveInterim = "";
+
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const res = event.results[i];
+          let bestText = res[0]?.transcript ?? "";
+          let bestConf = res[0]?.confidence ?? 0.92;
+          for (let k = 1; k < res.length; k++) {
+            const alt = res[k];
+            if (alt?.transcript && (alt.confidence ?? 0) > bestConf) {
+              bestText = alt.transcript;
+              bestConf = alt.confidence ?? bestConf;
+            }
+          }
+
+          if (res.isFinal) {
+            latestInterimRef.current = "";
+            handleFinalPhrase(
+              bestText,
+              Math.max(60, Math.min(99, Math.round(bestConf * 100) || 93))
+            );
+          } else {
+            liveInterim += bestText;
+          }
+        }
+
+        latestInterimRef.current = liveInterim;
+        setInterimText(liveInterim);
+      };
+
+      recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
+        if (disposed) return;
+        if (event.error === "no-speech") return;
+
+        if (event.error === "audio-capture") {
+          onAudioCaptureConflict?.();
+          if (restartTimer !== null) window.clearTimeout(restartTimer);
+          restartTimer = window.setTimeout(() => {
+            if (
+              !disposed &&
+              isActiveRef.current &&
+              !fatalErrorRef.current &&
+              engineRef.current === "web-speech"
+            ) {
+              try {
+                recognition.start();
+              } catch {
+                // Ignore restart error
+              }
+            }
+          }, 260);
+          return;
+        }
+
+        if (event.error === "aborted") {
+          abortedCount += 1;
+          if (abortedCount >= 2) {
+            fatalErrorRef.current = true;
+            onAutoSwitchEngine?.(
+              "whisper-local",
+              "النافذة المدمجة تقيد الاستماع المباشر للمتصفح — تم التبديل إلى Whisper المحلي المجاني."
+            );
+          }
+          return;
+        }
+
+        if (
+          event.error === "not-allowed" ||
+          event.error === "service-not-allowed" ||
+          event.error === "network"
+        ) {
+          fatalErrorRef.current = true;
+          onAutoSwitchEngine?.(
+            "whisper-local",
+            "تم التحويل إلى Whisper المحلي المجاني لعدم إتاحة خدمة المتصفح في هذه النافذة."
+          );
+          return;
+        }
+      };
+
+      recognition.onend = () => {
+        if (disposed) return;
+        flushPendingInterim();
+        if (
+          isActiveRef.current &&
+          !fatalErrorRef.current &&
+          engineRef.current === "web-speech"
+        ) {
+          restartTimer = window.setTimeout(() => {
+            if (
+              !disposed &&
+              isActiveRef.current &&
+              !fatalErrorRef.current &&
+              engineRef.current === "web-speech"
+            ) {
+              try {
+                recognition.start();
+              } catch {
+                // Ignore
+              }
+            }
+          }, 120);
+        }
+      };
+
+      recognitionCleanupRef.current = () => {
+        disposed = true;
+        window.clearInterval(watchdogTimer);
+        if (restartTimer !== null) window.clearTimeout(restartTimer);
+        try {
+          recognition.stop();
+        } catch {
+          // Ignore
+        }
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null;
+        }
+      };
+
+      try {
+        recognition.start();
+        return true;
+      } catch {
+        stopCurrentWebSpeech();
+        return false;
+      }
+    },
+    [
+      flushPendingInterim,
+      handleFinalPhrase,
+      lastLipActiveAtRef,
+      lastSpeechAudioAtRef,
+      onAudioCaptureConflict,
+      onAutoSwitchEngine,
+      stopCurrentWebSpeech,
+    ]
+  );
+
+  // Must be called synchronously inside user click gesture before async getUserMedia
+  const prepareSpeechOnUserGesture = useCallback(() => {
+    if (engineRef.current !== "web-speech") return;
+    if (!getSpeechRecognitionCtor()) return;
+    launchWebSpeechInstance(languageRef.current, true);
+  }, [launchWebSpeechInstance]);
 
   useEffect(() => {
     if (!isActive) {
@@ -449,174 +753,45 @@ export function useSpeechTranscription({
       if (isCapturingSpeechRef.current) {
         flushVadBufferToWhisper();
       }
+      stopCurrentWebSpeech();
+      setIsCapturingSpeech(false);
       setConnectionState("idle");
       setErrorMessage(null);
       fatalErrorRef.current = false;
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.stop();
-        } catch {
-          // Ignore
-        }
-        recognitionRef.current = null;
-      }
       return;
     }
 
     if (engine === "whisper-local") {
+      stopCurrentWebSpeech();
       setErrorMessage(null);
       ensureWhisperWorker();
-      setConnectionState(whisperReady ? "listening" : "connecting");
+      setConnectionState(whisperReadyRef.current ? "listening" : "connecting");
       return;
     }
 
-    // Engine 2: Free Browser Web Speech API (with automatic switch to Whisper if blocked)
-    const win = window as unknown as {
-      SpeechRecognition?: SpeechRecognitionCtor;
-      webkitSpeechRecognition?: SpeechRecognitionCtor;
-    };
-    const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
-
+    // Engine: Browser Web Speech API (instant word-by-word)
+    const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
       onAutoSwitchEngine?.(
         "whisper-local",
-        "المتصفح الحالي لا يدعم Web Speech API، تم التحويل لمحرك Whisper المحلي المجاني."
+        "المتصفح الحالي لا يدعم محرك الكلام الفوري، تم التحويل إلى Whisper المحلي المجاني."
       );
       return;
     }
 
-    let disposed = false;
-    let restartTimer: number | null = null;
-    let abortedCount = 0;
-    let receivedAnyResult = false;
-    fatalErrorRef.current = false;
-    setConnectionState("connecting");
-    setErrorMessage(null);
+    // If synchronously prestarted inside click handler for the same language, keep it alive
+    if (
+      recognitionRef.current &&
+      recognitionPrestartedRef.current &&
+      recognitionLangRef.current === language &&
+      !fatalErrorRef.current
+    ) {
+      recognitionPrestartedRef.current = false;
+      return;
+    }
 
-    const recognition = new Ctor();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.maxAlternatives = 3;
-    recognition.lang = language;
-    recognitionRef.current = recognition;
-
-    const watchdogTimer = window.setInterval(() => {
-      if (disposed || receivedAnyResult) return;
-      const recentlySpoke =
-        (lastLipActiveAtRef.current > 0 &&
-          Date.now() - lastLipActiveAtRef.current < 2600) ||
-        (lastSpeechAudioAtRef.current > 0 &&
-          Date.now() - lastSpeechAudioAtRef.current < 2600);
-      if (recentlySpoke && abortedCount >= 1) {
-        onAutoSwitchEngine?.(
-          "whisper-local",
-          "تم التبديل تلقائياً إلى Whisper المحلي المجاني لأن هذه النافذة تقيد محرك المتصفح."
-        );
-      }
-    }, 2500);
-
-    recognition.onstart = () => {
-      if (!disposed) setConnectionState("listening");
-    };
-
-    recognition.onspeechstart = () => {
-      if (!disposed) {
-        setConnectionState("listening");
-        setErrorMessage(null);
-      }
-    };
-
-    recognition.onresult = (event: SpeechRecognitionEventLike) => {
-      if (disposed) return;
-      receivedAnyResult = true;
-      abortedCount = 0;
-      setConnectionState("listening");
-      setErrorMessage(null);
-
-      let liveInterim = "";
-
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const res = event.results[i];
-        let bestText = res[0]?.transcript ?? "";
-        let bestConf = res[0]?.confidence ?? 0.9;
-        for (let k = 1; k < res.length; k++) {
-          const alt = res[k];
-          if (alt?.transcript && (alt.confidence ?? 0) > bestConf) {
-            bestText = alt.transcript;
-            bestConf = alt.confidence ?? bestConf;
-          }
-        }
-
-        if (res.isFinal) {
-          latestInterimRef.current = "";
-          handleFinalPhrase(
-            bestText,
-            Math.max(55, Math.min(99, Math.round(bestConf * 100) || 92))
-          );
-        } else {
-          liveInterim += bestText;
-        }
-      }
-
-      latestInterimRef.current = liveInterim;
-      setInterimText(liveInterim);
-    };
-
-    recognition.onerror = (event: SpeechRecognitionErrorEventLike) => {
-      if (disposed) return;
-      if (event.error === "no-speech") return;
-      if (event.error === "aborted") {
-        abortedCount += 1;
-        if (abortedCount >= 2) {
-          fatalErrorRef.current = true;
-          onAutoSwitchEngine?.(
-            "whisper-local",
-            "تم التحويل تلقائياً إلى Whisper المحلي المجاني لتعذر الاستماع المباشر في هذه النافذة."
-          );
-        }
-        return;
-      }
-      if (
-        event.error === "not-allowed" ||
-        event.error === "service-not-allowed" ||
-        event.error === "network"
-      ) {
-        fatalErrorRef.current = true;
-        onAutoSwitchEngine?.(
-          "whisper-local",
-          "تم التحويل تلقائياً إلى Whisper المحلي المجاني لعدم إتاحة خدمة المتصفح هنا."
-        );
-        return;
-      }
-      if (event.error === "audio-capture") {
-        onAudioCaptureConflict?.();
-        return;
-      }
-    };
-
-    recognition.onend = () => {
-      if (disposed) return;
-      flushPendingInterim();
-      if (
-        isActiveRef.current &&
-        !fatalErrorRef.current &&
-        engineRef.current === "web-speech"
-      ) {
-        restartTimer = window.setTimeout(() => {
-          if (!disposed && isActiveRef.current && !fatalErrorRef.current) {
-            try {
-              recognition.start();
-            } catch {
-              // Ignore
-            }
-          }
-        }, 160);
-      }
-    };
-
-    try {
-      recognition.start();
-    } catch {
+    const started = launchWebSpeechInstance(language, false);
+    if (!started) {
       onAutoSwitchEngine?.(
         "whisper-local",
         "تم التحويل تلقائياً إلى Whisper المحلي المجاني."
@@ -624,32 +799,19 @@ export function useSpeechTranscription({
     }
 
     return () => {
-      disposed = true;
-      window.clearInterval(watchdogTimer);
-      if (restartTimer !== null) window.clearTimeout(restartTimer);
-      try {
-        recognition.stop();
-      } catch {
-        // Ignore
-      }
-      if (recognitionRef.current === recognition) {
-        recognitionRef.current = null;
-      }
+      stopCurrentWebSpeech();
     };
   }, [
     isActive,
     engine,
     language,
     restartToken,
-    whisperReady,
     ensureWhisperWorker,
-    handleFinalPhrase,
     flushPendingInterim,
     flushVadBufferToWhisper,
-    lastLipActiveAtRef,
-    lastSpeechAudioAtRef,
+    launchWebSpeechInstance,
     onAutoSwitchEngine,
-    onAudioCaptureConflict,
+    stopCurrentWebSpeech,
   ]);
 
   const clearTranscript = useCallback(() => {
@@ -663,7 +825,7 @@ export function useSpeechTranscription({
 
   const restoreFilteredSnippet = useCallback(
     (snippet: string) => {
-      handleFinalPhrase(snippet, 90, true);
+      handleFinalPhrase(snippet, 92, true);
       setFilteredSnippets((prev) => prev.filter((item) => item !== snippet));
       setLastVerificationNote(null);
     },
@@ -673,8 +835,9 @@ export function useSpeechTranscription({
   const retrySpeech = useCallback(() => {
     fatalErrorRef.current = false;
     setErrorMessage(null);
+    stopCurrentWebSpeech();
     setRestartToken((n) => n + 1);
-  }, []);
+  }, [stopCurrentWebSpeech]);
 
   const updateSegmentText = useCallback((id: string, nextText: string) => {
     setSegments((prev) =>
@@ -694,10 +857,13 @@ export function useSpeechTranscription({
     filteredNoiseCount,
     filteredSnippets,
     lastVerificationNote,
+    isCapturingSpeech,
     isProcessingChunk,
     whisperProgress,
     whisperReady,
     whisperDevice,
+    prepareSpeechOnUserGesture,
+    stopCurrentWebSpeech,
     handleAudioSamples16k,
     clearTranscript,
     restoreFilteredSnippet,
